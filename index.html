@@ -303,7 +303,8 @@
         const LOGIN_TOKEN_KEY = 'kasir_login_token';
         const LOGIN_TOKEN = 'perdanawater-logged-in';
 
-        const URL_SHEET = 'https://script.google.com/macros/s/AKfycbxZ_-4-1Y5c9VdP45RcQOVNBbQJ91bPr0jUsHysw--Vo91jJBYY0Ug0cwVO7BpO_VbYrQ/exec';
+        const URL_SHEET = 'https://script.google.com/macros/s/AKfycbzRwwfLsFsNEwBuxEeHB328TcbtuJ64s99B-5kSD3CXJBMOmAl8cfzeJXV4udYdgIyT-g/exec';
+        const URL_WEEKLY_SYNC = 'https://script.google.com/macros/s/AKfycbyx7tGW8tKw74q00dCGyCRl5Hg-tCNCVOL8Ew2gENhA3CA9YXMJcbDQnpp3Tw4vUq7BTA/exec';
 
         function checkLogin() {
             const isLoggedIn = localStorage.getItem(LOGIN_TOKEN_KEY) === LOGIN_TOKEN;
@@ -380,6 +381,8 @@
         let cart = [];
         let transactions = [];
         let reportEditTransactions = [];
+        let skipNextStockSync = false;
+        let weeklySyncWarningShown = false;
         let activeBranch = localStorage.getItem('kasir_active_branch') || 'TOKO UTAMA';
         let locations = ['TOKO UTAMA'];
 
@@ -465,6 +468,7 @@
                     normalized.branches.unshift({ ...template, name: 'TOKO UTAMA', priceHistory: [], modalHistory: [] });
                 }
                 normalized.transfers = Array.isArray(p.transfers) ? p.transfers : [];
+                normalized.stockMovements = Array.isArray(p.stockMovements) ? p.stockMovements : [];
                 return normalized;
             });
         }
@@ -508,6 +512,21 @@
                 p.stokPcs = p.stockByBranch[branchName];
                 p.stok = p.stokPcs;
             }
+        }
+
+        function recordStockPurchase(product, branch, quantity) {
+            const qtyPcs = Math.floor(Number(quantity) || 0);
+            if (qtyPcs <= 0) return;
+            if (!Array.isArray(product.stockMovements)) product.stockMovements = [];
+            product.stockMovements.push({
+                id: `PUR-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+                type: 'purchase',
+                at: new Date().toISOString(),
+                productId: product.id,
+                productName: product.nama,
+                branch,
+                qtyPcs
+            });
         }
 
         function getUnitInfo(p, unit, branchName = activeBranch) {
@@ -562,24 +581,44 @@
         }
 
         function kirimStokKeSheets() {
-            if (!URL_SHEET || URL_SHEET.includes('PASTE_URL')) return;
-            fetch(URL_SHEET, {
+            if (!URL_WEEKLY_SYNC || URL_WEEKLY_SYNC.includes('PASTE_')) {
+                console.warn('URL_WEEKLY_SYNC belum diisi; sinkron stok mingguan dilewati.');
+                if (!weeklySyncWarningShown) {
+                    weeklySyncWarningShown = true;
+                    showToast('Sinkron stok mingguan belum dikonfigurasi.', 'bg-amber-500');
+                }
+                return;
+            }
+            fetch(URL_WEEKLY_SYNC, {
                 method: 'POST',
                 body: JSON.stringify({
                     type: 'stok',
                     products: products.map(p => ({
+                        id: p.id,
                         nama: p.nama,
                         hargaModal: Number(p.hargaModal || 0),
                         harga: p.harga,
                         stok: Number(p.stokPcs ?? p.stok ?? 0),
                         pcsPerPack: Number(p.pcsPerPack || 1),
                         branches: p.branches || [],
-                        stockByBranch: p.stockByBranch || {}
+                        stockByBranch: p.stockByBranch || {},
+                        stockMovements: p.stockMovements || []
                     }))
                 })
             })
-            .then(() => console.log('✅ Stok tersinkron ke Sheets'))
-            .catch(err => console.error('❌ Gagal kirim stok:', err));
+            .then(response => response.json())
+            .then(result => {
+                if (!result || !result.ok) throw new Error(result?.error || 'Respons sinkron stok tidak valid.');
+                weeklySyncWarningShown = false;
+                console.log('✅ Stok mingguan tersinkron ke Sheets');
+            })
+            .catch(err => {
+                console.error('❌ Gagal kirim stok:', err);
+                if (!weeklySyncWarningShown) {
+                    weeklySyncWarningShown = true;
+                    showToast('Gagal sinkron stok mingguan. Periksa koneksi dan deployment.', 'bg-amber-500');
+                }
+            });
         }
 
         // ==========================================
@@ -589,7 +628,8 @@
             if (useFirebase && db) {
                 db.ref('pos_data').on('value', (snapshot) => {
                     const data = snapshot.val();
-                    if (data && data.products) {
+                    const seededDemo = !(data && data.products);
+                    if (!seededDemo) {
                         products = Array.isArray(data.products) ? data.products : Object.values(data.products);
                         transactions = Array.isArray(data.transactions)
                             ? data.transactions
@@ -601,9 +641,14 @@
                     } else {
                         products = dummyProducts;
                         transactions = [];
-                        saveData();
+                        skipNextStockSync = true;
+                        saveData(false);
                     }
                     renderAll();
+                    if (!seededDemo) {
+                        if (skipNextStockSync) skipNextStockSync = false;
+                        else kirimStokKeSheets();
+                    }
                 }, (error) => {
                     console.error("Firebase Error:", error);
                     loadFromLocal();
@@ -614,11 +659,13 @@
         }
 
         function loadFromLocal() {
+            let shouldSyncStock = false;
             try {
                 const localData = localStorage.getItem('pos_data');
                 if (localData) {
                     const parsed = JSON.parse(localData);
                     products = parsed.products || dummyProducts;
+                    shouldSyncStock = Array.isArray(products) && products.length > 0;
                     transactions = parsed.transactions || [];
                     products = normalizeProducts(products);
                     locations = Array.isArray(parsed.locations) ? parsed.locations : ['TOKO UTAMA'];
@@ -628,11 +675,15 @@
                     products = dummyProducts;
                     transactions = [];
                 }
-            } catch (e) { products = dummyProducts; }
+            } catch (error) {
+                console.error('Gagal membaca data lokal:', error);
+                products = dummyProducts;
+            }
             renderAll();
+            if (shouldSyncStock) kirimStokKeSheets();
         }
 
-        function saveData() {
+        function saveData(syncStock = true) {
             try {
                 localStorage.setItem('pos_data', JSON.stringify({ products, transactions, locations }));
             } catch (e) { console.error("Gagal simpan LocalStorage:", e); }
@@ -643,7 +694,7 @@
                     showToast('Gagal sinkron ke Cloud, data tersimpan di HP', 'bg-amber-500');
                 });
             }
-            kirimStokKeSheets();
+            if (syncStock) kirimStokKeSheets();
         }
 
         // ==========================================
@@ -1312,6 +1363,7 @@
                 if (editId) {
                     const p = products.find(x => x.id === editId);
                     if (p) {
+                        const previousMainStock = getBranchStock(p, 'TOKO UTAMA');
                         const oldBranch = getBranch(p, cabang);
                         const now = new Date().toISOString();
                         const priceHistory = Array.isArray(oldBranch?.priceHistory) ? oldBranch.priceHistory : [];
@@ -1348,6 +1400,9 @@
                         if (!p.stockByBranch || typeof p.stockByBranch !== 'object') p.stockByBranch = {};
                         if (!Object.prototype.hasOwnProperty.call(p.stockByBranch, cabang) && cabang !== 'TOKO UTAMA') p.stockByBranch[cabang] = 0;
                         setBranchStock(p, 'TOKO UTAMA', stok);
+                        if (stok > previousMainStock) {
+                            recordStockPurchase(p, 'TOKO UTAMA', stok - previousMainStock);
+                        }
                     }
                     showToast('Produk berhasil diperbarui', 'bg-emerald-500');
                 } else {
@@ -1357,18 +1412,20 @@
                     if (existingProduct) {
                         const stokLama = getBranchStock(existingProduct, cabang);
                         setBranchStock(existingProduct, cabang, stokLama + stok);
+                        recordStockPurchase(existingProduct, cabang, stok);
                         showToast(`Stok ${nama} bertambah dari ${stokLama} menjadi ${stokLama + stok} pcs`, 'bg-emerald-500');
                     } else {
                         const newId = 'P' + Date.now();
                         const now = new Date().toISOString();
                         const stokTokoUtama = cabang === 'TOKO UTAMA' ? stok : 0;
-                        products.push({
+                        const newProduct = {
                             id: newId, nama,
                             pcsPerPack: isiPack, packName: 'PACK',
                             saleType,
                             stokPcs: stokTokoUtama, stok: stokTokoUtama,
                             hargaModal, harga, hargaPack,
                             stockByBranch: { 'TOKO UTAMA': stokTokoUtama, [cabang]: stok },
+                            stockMovements: [],
                             branches: [{
                                 name: cabang,
                                 hargaPcs: harga,
@@ -1378,7 +1435,9 @@
                                 priceHistory: [{ at: now, branch: cabang, hargaPcs: harga, hargaPack }],
                                 modalHistory: [{ at: now, branch: cabang, hargaModalPcs: hargaModal, hargaModalPack }]
                             }]
-                        });
+                        };
+                        products.push(newProduct);
+                        recordStockPurchase(newProduct, cabang, stok);
                         showToast('Produk baru berhasil ditambahkan', 'bg-emerald-500');
                     }
                 }
