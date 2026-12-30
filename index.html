@@ -304,7 +304,7 @@
         const LOGIN_TOKEN = 'perdanawater-logged-in';
 
         const URL_SHEET = 'https://script.google.com/macros/s/AKfycbzRwwfLsFsNEwBuxEeHB328TcbtuJ64s99B-5kSD3CXJBMOmAl8cfzeJXV4udYdgIyT-g/exec';
-        const URL_WEEKLY_SYNC = 'https://script.google.com/macros/s/AKfycbyx7tGW8tKw74q00dCGyCRl5Hg-tCNCVOL8Ew2gENhA3CA9YXMJcbDQnpp3Tw4vUq7BTA/exec';
+        const URL_WEEKLY_SYNC = 'https://script.google.com/macros/s/AKfycbzwZHAty5hgne3fYUIpSL_tRPIhEm5TY9k8lJv6oRk4sGKeeraumRS8DIeHO5Ktjm9BXg/exec';
 
         function checkLogin() {
             const isLoggedIn = localStorage.getItem(LOGIN_TOKEN_KEY) === LOGIN_TOKEN;
@@ -593,6 +593,7 @@
                 method: 'POST',
                 body: JSON.stringify({
                     type: 'stok',
+                    transactions,
                     products: products.map(p => ({
                         id: p.id,
                         nama: p.nama,
@@ -987,11 +988,24 @@
                 if (paymentSelect) reportEditTransactions[transactionIndex].paymentMethod = paymentSelect.value;
                 const items = [];
                 card.querySelectorAll('.report-item').forEach(row => {
+                    const itemIndex = Number(row.dataset.index);
+                    const existingItem = reportEditTransactions[transactionIndex].items?.[itemIndex] || {};
+                    const qty = parseInt(row.querySelector('.report-item-qty').value.replace(/[^0-9]/g, '')) || 0;
+                    const unitPieces = Number(existingItem.unitPieces || 1);
+                    const nama = row.querySelector('.report-item-name').value.trim().toUpperCase();
+                    const metadata = { ...existingItem };
+                    const existingName = String(existingItem.nama || existingItem.name || '').trim().toUpperCase();
+                    if (existingName && existingName !== nama) {
+                        delete metadata.id;
+                        delete metadata.productId;
+                    }
                     items.push({
-                        nama: row.querySelector('.report-item-name').value.trim().toUpperCase(),
-                        qty: parseInt(row.querySelector('.report-item-qty').value.replace(/[^0-9]/g, '')) || 0,
+                        ...metadata,
+                        nama,
+                        qty,
                         hargaModal: parseInt(row.querySelector('.report-item-modal').value.replace(/[^0-9]/g, '')) || 0,
-                        hargaJual: parseInt(row.querySelector('.report-item-price').value.replace(/[^0-9]/g, '')) || 0
+                        hargaJual: parseInt(row.querySelector('.report-item-price').value.replace(/[^0-9]/g, '')) || 0,
+                        piecesSold: qty * unitPieces
                     });
                 });
                 reportEditTransactions[transactionIndex].items = items;
@@ -1123,7 +1137,7 @@
                 const items = [];
                 let total = 0;
                 let profit = 0;
-                card.querySelectorAll('.report-item').forEach(row => {
+                card.querySelectorAll('.report-item').forEach((row, itemIndex) => {
                     const nama = row.querySelector('.report-item-name').value.trim().toUpperCase();
                     const qty = parseInt(row.querySelector('.report-item-qty').value.replace(/[^0-9]/g, '')) || 0;
                     const hargaModal = parseInt(row.querySelector('.report-item-modal').value.replace(/[^0-9]/g, '')) || 0;
@@ -1131,7 +1145,24 @@
                     if (!nama || qty <= 0) return;
                     const subtotal = hargaJual * qty;
                     const itemProfit = subtotal - (hargaModal * qty);
-                    items.push({ nama, qty, hargaModal, hargaJual, subtotal, profit: itemProfit });
+                    const existingItem = original.items?.[itemIndex] || {};
+                    const existingName = String(existingItem.nama || existingItem.name || '').trim().toUpperCase();
+                    const metadata = { ...existingItem };
+                    if (existingName !== nama) {
+                        delete metadata.id;
+                        delete metadata.productId;
+                    }
+                    const unitPieces = Number(existingItem.unitPieces || 1);
+                    items.push({
+                        ...metadata,
+                        nama,
+                        qty,
+                        hargaModal,
+                        hargaJual,
+                        subtotal,
+                        profit: itemProfit,
+                        piecesSold: qty * unitPieces
+                    });
                     total += subtotal;
                     profit += itemProfit;
                 });
